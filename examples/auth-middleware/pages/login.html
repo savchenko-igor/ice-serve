@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>Log in</h1>
+    <p class="muted">Log in to open your account.</p>
+    <form method="post" action="/account/login">
+      <input type="hidden" name="next" value="{{next}}">
+      <label for="login">Login</label>
+      <input id="login" name="login" type="text" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p class="error" role="alert">{{error}}</p>
+      <div class="actions">
+        <button class="btn" type="submit">Log in</button>
+        <a class="btn secondary" href="/">Home</a>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

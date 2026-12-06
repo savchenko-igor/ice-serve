@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Auth middleware</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>Auth middleware</h1>
+    <p class="muted">This page is public. Everything under <code>/account</code> goes through a middleware that sends visitors who are not logged in to <code>/account/login</code>.</p>
+    <ul class="features">
+      <li>Users: <code>alice</code> / <code>wonderland</code> and <code>bob</code> / <code>builder</code></li>
+      <li>Users and sessions are kept in memory and reset when the server restarts</li>
+    </ul>
+    <div class="actions">
+      <a class="btn" href="/account/index">My account</a>
+    </div>
+  </main>
+</body>
+</html>

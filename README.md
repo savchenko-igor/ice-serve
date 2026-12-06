@@ -21,6 +21,7 @@ library.
 | `app.get("/", (req, res) => res.send("Hi"))` | `server.register_handler("GET", "/", \|_req, res\| res.send("Hi"))` |
 | `res.status(201).json(body)` | `res.status(201).json(body)` |
 | `res.sendFile(path)` | `res.send_file(path)` |
+| `app.use("/account", (req, res, next) => ...)` | `server.use_middleware("/account", \|req, res, next\| ...)` |
 | `app.use("/static", express.static("public"))` | `server.set_static_directory("public")` |
 | `req.session` with `express-session` | `req.session()` after `server.enable_sessions(MemorySessionStore::new(), ttl_secs)` |
 | `cluster` module, one process per core | `server.set_workers(HttpServer::available_cores())`, one thread per core |
@@ -35,6 +36,7 @@ response.
   `SO_REUSEPORT` socket
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
+- Express-style middleware by path prefix
 - Server-side sessions in memory or in your own storage
 - Slowloris timeouts, a connection limit, graceful shutdown on Ctrl+C and SIGTERM
 - A per-worker startup hook for thread-local resources such as a warm V8 isolate
@@ -68,9 +70,11 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 |---|---|---|
 | `basic` | http://127.0.0.1:7878 | Pages, login and logout, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
+| `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
 
 ```sh
 cargo run -p basic
+cargo run -p auth-middleware
 ```
 
 The React example needs its frontend built first:
@@ -102,6 +106,10 @@ server.register_handler("GET", "/hello", |_req, res| res.text("Hello!"));
 
 - A route is an exact path: `/users` matches `/users` and `/users?page=2`. The query string
   is in `req.query` (the raw text after `?`).
+- `req.path` is decoded and normalized before middleware and routing: `%xx` escapes are
+  decoded and repeated slashes are collapsed, so `/a%20b` is `/a b` and `//a//b` is `/a/b`. A
+  path with a `.` or `..` segment, an encoded `/`, a backslash, a NUL byte, a broken escape or
+  invalid UTF-8 gets `400`.
 - `HEAD` is served by the `GET` handler without a body. `OPTIONS` is answered by rexpress
   itself with `204` and an `Allow` header listing the methods of the path, or `404` for an
   unknown path; handlers are not called for `OPTIONS`.
@@ -133,7 +141,10 @@ server.register_handler("GET", "/hits", move |_req, res| {
 | `req.body`, `req.body_str()` | Body as bytes, or as text (invalid UTF-8 is replaced) |
 | `req.header("content-type")` | Header value; the name is case-insensitive |
 | `req.cookie("name")` | Cookie value |
+| `req.query_param("next")` | Decoded value of a query string parameter, like `req.query.next` in Express |
+| `req.form()` | Body decoded as `application/x-www-form-urlencoded` into a `HashMap<String, String>`, like `express.urlencoded()` |
 | `req.session()`, `req.existing_session()` | Session of the request, loaded from the store on first use; see [Sessions](#sessions) |
+| `req.locals` | `HashMap<String, String>` for passing values from middleware to the handler |
 | `req.worker()` | Index of the worker thread that handles the request |
 
 ```rust
@@ -155,6 +166,7 @@ The handler gets `res`, a response with status `200` and no body, and fills it i
 | Method | What it does |
 |---|---|
 | `res.status(code)` | Sets the status |
+| `res.status_code()` | Reads the status, for example in a middleware after `next.run` |
 | `res.content_type(value)` | Sets `Content-Type` |
 | `res.set_header(name, value)`, `res.remove_header(name)`, `res.header(name)` | Set, remove or read a header |
 | `res.send(body)` | Sends a string, a `Vec<u8>` buffer, a `&[u8]` slice or a byte array such as `b"..."`; unless a content type is set, strings go as `text/html` and bytes as `application/octet-stream` |
@@ -203,6 +215,66 @@ gzip when the client accepts it and the body is 512 bytes to 16 MiB (files sent 
 `res.send_file` or from the static directory: up to 1 MiB), unless the response already has
 `Content-Encoding` or gzip does not make it smaller. Streamed bodies are sent as they are.
 
+## Middleware
+
+A middleware is a closure `|req, res, next|` registered for a path prefix, like `app.use` in
+Express:
+
+```rust
+use rexpress::{Next, Request, Response};
+
+fn require_login(req: &mut Request, res: &mut Response, next: Next<'_>) {
+    let login = req
+        .existing_session()
+        .ok()
+        .flatten()
+        .and_then(|session| session.get("login").map(str::to_owned));
+    match login {
+        Some(login) => {
+            req.locals.insert("login".to_owned(), login);
+            next.run(req, res);
+        }
+        None => res.redirect("/login"),
+    }
+}
+
+server.use_middleware("/account", require_login);
+
+server.register_handler("GET", "/account/index", |req, res| {
+    let login = req.locals.get("login").cloned().unwrap_or_default();
+    res.text(format!("Hello, {login}"));
+});
+```
+
+- The prefix matches whole path segments: `/account` and `/account/` match `/account` and
+  `/account/index`, but not `/accounts`. The prefix `/` matches every request.
+- The prefix is matched against the normalized `req.path`, the same path that routing and
+  static files use, so `/%61ccount/index` or `//account//index` cannot skip a middleware on
+  `/account`.
+- Middleware runs in the order of `use_middleware` calls, for every request that matches its
+  prefix: handlers, static files, `OPTIONS`, `404` and `405`.
+- `next.run(req, res)` passes the request on to the next matching middleware and finally to
+  the route. A middleware that does not call it ends the request with what it put into `res`.
+- Code after `next.run` runs after the handler, with the final response in `res`: `304`,
+  `206` and gzip are already applied, so `res.status_code()` is the status the client gets:
+
+```rust
+use std::time::Instant;
+
+server.use_middleware("/", |req, res, next| {
+    let started = Instant::now();
+    next.run(req, res);
+    eprintln!("{} {} -> {} in {:?}", req.method, req.path, res.status_code(), started.elapsed());
+});
+```
+
+- Headers that a middleware sets before `next.run` stay on the response, including on the
+  `404` and `405` responses of rexpress. A panic in a middleware gives a `500` response, like a
+  panic in a handler.
+- [`examples/auth-middleware`](examples/auth-middleware/src/main.rs) is a complete example: a
+  middleware on `/account` lets `/account/login` through, sends other pages to the login form
+  and answers `401` to API calls, and the handlers use the login it puts into `req.locals`.
+
 ## JSON
 
 `rexpress::json` is a small JSON module:
@@ -235,8 +307,10 @@ server.set_static_directory(concat!(env!("CARGO_MANIFEST_DIR"), "/static"));
 - Files are served under `/static/...` with a `Content-Type` based on the extension,
   `ETag` / `304`, single-range `Range` requests and gzip. A directory URL serves its
   `index.html`.
-- Path segments starting with `.` and paths that leave the directory, such as
-  `/static/../secret`, get `404`.
+- `..` segments get `400` (see [Routing](#routing)); file names starting with `.` and symbolic
+  links that lead out of the directory get `404`.
+- A middleware on a part of the static directory, such as `/static/private`, protects every
+  file under it.
 - `404.html` from this directory is used as the 404 page.
 - `set_static_directory` panics if the directory does not exist or is not a directory; the
   message shows the path, and for a missing directory also the current directory. A relative
@@ -420,6 +494,7 @@ to 2 MiB; above that the connection is closed.
 rexpress/            the server library
 examples/basic/       pages, JSON API, sessions in JSON files
 examples/react-ssr/   React SSR in V8, sessions in memory
+examples/auth-middleware/  middleware with a login form, sessions in memory
 ```
 
 ## Tests

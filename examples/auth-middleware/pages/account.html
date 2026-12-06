@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My account</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>Hello, <span id="greeting">{{name}}</span></h1>
+    <p class="muted">The middleware checked your session before this page was rendered.</p>
+
+    <dl class="info">
+      <dt>Login</dt>
+      <dd>{{login}}</dd>
+    </dl>
+
+    <form id="name-form">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" value="{{name}}" maxlength="40" required>
+      <p class="error" id="error" role="alert"></p>
+      <div class="actions">
+        <button class="btn" type="submit">Save name</button>
+      </div>
+    </form>
+
+    <form class="actions" method="post" action="/account/logout">
+      <a class="btn secondary" href="/">Home</a>
+      <button class="btn secondary" type="submit">Log out</button>
+    </form>
+  </main>
+
+  <script>
+    const form = document.getElementById("name-form");
+    const error = document.getElementById("error");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      error.textContent = "";
+      try {
+        const response = await fetch("/account/changeName", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: form.name.value }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (response.ok) {
+          document.getElementById("greeting").textContent = data.name;
+        } else {
+          error.textContent = data.error || `Error ${response.status}`;
+        }
+      } catch {
+        error.textContent = "Server unavailable";
+      }
+    });
+  </script>
+</body>
+</html>

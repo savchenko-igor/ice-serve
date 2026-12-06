@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "auth-middleware"
+version = "0.1.0"
+dependencies = [
+ "rexpress",
+]
+
+[[package]]
 name = "basic"
 version = "0.1.0"
 dependencies = [

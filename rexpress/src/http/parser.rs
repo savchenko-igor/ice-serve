@@ -3,7 +3,10 @@ use std::{
     mem,
 };
 
-use super::request::{Request, Version};
+use super::{
+    path,
+    request::{Request, Version},
+};
 use crate::session::CookieUpdate;
 
 pub const MAX_HEADER_SIZE: usize = 8 * 1024;
@@ -261,6 +264,7 @@ fn parse_head(head: &[u8]) -> Result<Head, u16> {
         version,
         headers,
         body: Vec::new(),
+        locals: HashMap::new(),
         sessions: None,
         session: None,
         session_loaded: false,
@@ -296,10 +300,11 @@ fn parse_target(method: &str, target: &str) -> Result<(String, String), u16> {
         }
     };
 
-    let (path, query) = origin_form
+    let (raw_path, query) = origin_form
         .split_once('?')
         .unwrap_or((&origin_form, ""));
-    Ok((path.to_owned(), query.to_owned()))
+    let path = path::normalize(raw_path).ok_or(400_u16)?;
+    Ok((path, query.to_owned()))
 }
 
 fn parse_content_length(value: &str) -> Result<usize, u16> {
@@ -421,6 +426,17 @@ mod tests {
 
     fn parse_all(raw: &[u8]) -> Parse {
         RequestParser::default().advance(raw, MAX)
+    }
+
+    #[test]
+    fn paths_are_normalized_or_rejected() {
+        let (req, _) = complete(b"GET //a%20b///c/?x=%2F HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert_eq!((req.path.as_str(), req.query.as_str()), ("/a b/c/", "x=%2F"));
+
+        for target in ["/a/../b", "/%2e%2e/x", "/a%2Fb", "/a%00", "/%zz", "/%FF"] {
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n");
+            assert_eq!(error(raw.as_bytes()), 400, "{target}");
+        }
     }
 
     fn complete(raw: &[u8]) -> (Request, usize) {

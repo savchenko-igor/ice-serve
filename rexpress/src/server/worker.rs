@@ -4,7 +4,6 @@ use std::{
     collections::{BinaryHeap, HashMap},
     io::{self, Read, Write},
     panic::{self, AssertUnwindSafe},
-    path::Path,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -12,13 +11,13 @@ use std::{
 use mio::{Events, Interest, Poll, Token, net::TcpListener};
 
 use super::{
-    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, Next,
-    SERVER_NAME, SESSION_CLEANUP_INTERVAL, STATIC_URL_PREFIX, Shared, WAKER,
+    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, SERVER_NAME,
+    SESSION_CLEANUP_INTERVAL, Shared, WAKER,
     connection::{Connection, Flush, Permit, Source},
-    allow_header, method_not_allowed, negotiate, not_found, run_handler, signal, static_files,
+    signal,
 };
 use crate::{
-    http::{self, Body, Parse, Request, Response, Version},
+    http::{self, Body, Parse, Response, Version},
     session,
 };
 
@@ -184,11 +183,11 @@ impl Worker {
             return;
         };
         match self.drive(&mut conn) {
-            Next::Keep => {
+            Flow::Keep => {
                 self.schedule(token, &mut conn);
                 self.connections.insert(token, conn);
             }
-            Next::Close => {
+            Flow::Close => {
                 let _ = self.poll.registry().deregister(&mut conn.stream);
             }
         }
@@ -200,18 +199,18 @@ impl Worker {
         }
     }
 
-    fn drive(&mut self, conn: &mut Connection) -> Next {
+    fn drive(&mut self, conn: &mut Connection) -> Flow {
         if conn.lingering.is_some() {
             return conn.drain_linger();
         }
         if !conn.peer_closed && Self::read_available(conn).is_err() {
-            return Next::Close;
+            return Flow::Close;
         }
 
         loop {
             match conn.out.flush(&mut conn.stream, &mut conn.last_write) {
-                Flush::Blocked => return Next::Keep,
-                Flush::Error => return Next::Close,
+                Flush::Blocked => return Flow::Keep,
+                Flush::Error => return Flow::Close,
                 Flush::Done => {}
             }
 
@@ -231,12 +230,12 @@ impl Worker {
                         conn.request_started.or(Some(Instant::now()))
                     };
                     if conn.peer_closed {
-                        return Next::Close;
+                        return Flow::Close;
                     }
                     if self.shutdown_deadline.is_some() && conn.request_started.is_none() {
-                        return Next::Close;
+                        return Flow::Close;
                     }
-                    return Next::Keep;
+                    return Flow::Keep;
                 }
                 Parse::ExpectContinue => {
                     conn.out.push(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec());
@@ -259,7 +258,7 @@ impl Worker {
                     let head_only = request.method == "HEAD";
                     let version = request.version;
 
-                    let response = self.dispatch(request);
+                    let response = self.shared.dispatch(self.id, request);
                     self.queue_response(conn, response, keep_alive, head_only, version);
                 }
             }
@@ -322,20 +321,20 @@ impl Worker {
                 continue;
             };
             match self.on_timeout(&mut conn) {
-                Next::Keep => {
+                Flow::Keep => {
                     self.schedule(token, &mut conn);
                     self.connections.insert(token, conn);
                 }
-                Next::Close => {
+                Flow::Close => {
                     let _ = self.poll.registry().deregister(&mut conn.stream);
                 }
             }
         }
     }
 
-    fn on_timeout(&mut self, conn: &mut Connection) -> Next {
+    fn on_timeout(&mut self, conn: &mut Connection) -> Flow {
         if conn.lingering.is_some() || !conn.out.is_empty() {
-            return Next::Close;
+            return Flow::Close;
         }
         if conn.request_started.is_some() {
             conn.reset_request();
@@ -344,58 +343,7 @@ impl Worker {
             self.queue_response(conn, response, false, false, Version::Http11);
             return self.drive(conn);
         }
-        Next::Close
-    }
-
-    fn dispatch(&self, mut request: Request) -> Response {
-        request.worker = self.id;
-        let response = self.route(&mut request);
-        negotiate::finalize(&request, response)
-    }
-
-    fn route(&self, request: &mut Request) -> Response {
-        if request.method == "OPTIONS" {
-            return self.options(request);
-        }
-
-        if let Some(methods) = self.shared.routes.get(request.path.as_str()) {
-            let handler = methods.get(request.method.as_str()).or_else(|| {
-                if request.method == "HEAD" { methods.get("GET") } else { None }
-            });
-            let Some(handler) = handler else {
-                return method_not_allowed(allow_header(methods.keys().map(String::as_str)));
-            };
-            return run_handler(handler, request, self.shared.sessions.as_ref());
-        }
-
-        if let Some((dir, rest)) = self.static_target(&request.path) {
-            return match request.method.as_str() {
-                "GET" | "HEAD" => static_files::serve(dir, rest),
-                _ => method_not_allowed("GET, HEAD, OPTIONS".to_owned()),
-            };
-        }
-
-        not_found(self.shared.static_dir.as_deref())
-    }
-
-    fn options(&self, request: &Request) -> Response {
-        let routes = &self.shared.routes;
-        let allow = if request.path == "*" {
-            let all = routes.values().flat_map(|m| m.keys().map(String::as_str));
-            allow_header(all.chain(["GET"]))
-        } else if let Some(methods) = routes.get(request.path.as_str()) {
-            allow_header(methods.keys().map(String::as_str))
-        } else if self.static_target(&request.path).is_some() {
-            "GET, HEAD, OPTIONS".to_owned()
-        } else {
-            return not_found(self.shared.static_dir.as_deref());
-        };
-        Response::with_status(204).with_header("Allow", allow)
-    }
-
-    fn static_target<'a>(&'a self, path: &'a str) -> Option<(&'a Path, &'a str)> {
-        let dir = self.shared.static_dir.as_deref()?;
-        Some((dir, path.strip_prefix(STATIC_URL_PREFIX)?))
+        Flow::Close
     }
 
     fn queue_response(

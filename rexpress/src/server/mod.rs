@@ -1,6 +1,7 @@
 mod connection;
 mod listener;
 mod negotiate;
+mod router;
 mod signal;
 mod static_files;
 mod worker;
@@ -21,6 +22,7 @@ use mio::{Interest, Poll, Token, Waker};
 
 use crate::{
     http::{Request, Response},
+    middleware::{Middleware, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
 };
 use worker::Worker;
@@ -72,7 +74,7 @@ impl Default for Config {
     }
 }
 
-enum Next {
+enum Flow {
     Keep,
     Close,
 }
@@ -81,6 +83,7 @@ struct Shared {
     config: Config,
     statuses: HashMap<u16, &'static str>,
     routes: Routes,
+    middleware: Vec<Middleware>,
     static_dir: Option<Arc<Path>>,
     sessions: Option<Arc<Sessions>>,
     active_connections: Arc<AtomicUsize>,
@@ -94,6 +97,7 @@ pub struct HttpServer {
     config: Config,
     statuses: HashMap<u16, &'static str>,
     routes: Routes,
+    middleware: Vec<Middleware>,
     static_dir: Option<PathBuf>,
     sessions: Option<Sessions>,
     worker_start: Option<WorkerHook>,
@@ -133,6 +137,7 @@ impl HttpServer {
             config: Config::default(),
             statuses,
             routes: HashMap::new(),
+            middleware: Vec::new(),
             static_dir: None,
             sessions: None,
             worker_start: None,
@@ -182,6 +187,13 @@ impl HttpServer {
         self.worker_start = Some(Box::new(hook));
     }
 
+    pub fn use_middleware<F>(&mut self, prefix: &str, middleware: F)
+    where
+        F: Fn(&mut Request, &mut Response, Next<'_>) + Send + Sync + 'static,
+    {
+        self.middleware.push(Middleware::new(prefix, Box::new(middleware)));
+    }
+
     pub fn register_handler<F>(&mut self, method: &str, path: &str, handler: F)
     where
         F: Fn(&mut Request, &mut Response) + Send + Sync + 'static,
@@ -206,6 +218,20 @@ impl HttpServer {
         self.static_dir = Some(resolved);
     }
 
+    fn into_shared(self, wakers: Vec<Waker>) -> Shared {
+        Shared {
+            config: self.config,
+            statuses: self.statuses,
+            routes: self.routes,
+            middleware: self.middleware,
+            static_dir: self.static_dir.map(Arc::from),
+            sessions: self.sessions.map(Arc::new),
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            wakers,
+            worker_start: self.worker_start,
+        }
+    }
+
     pub fn handle_incoming_connections(self) {
         signal::install();
 
@@ -228,20 +254,11 @@ impl HttpServer {
             loops.push((poll, listener));
         }
 
-        let shared = Arc::new(Shared {
-            config: self.config,
-            statuses: self.statuses,
-            routes: self.routes,
-            static_dir: self.static_dir.map(Arc::from),
-            sessions: self.sessions.map(Arc::new),
-            active_connections: Arc::new(AtomicUsize::new(0)),
-            wakers,
-            worker_start: self.worker_start,
-        });
+        let addr = self.addr;
+        let shared = Arc::new(self.into_shared(wakers));
 
         eprintln!(
-            "listening on http://{} with {workers} worker(s){}",
-            self.addr,
+            "listening on http://{addr} with {workers} worker(s){}",
             if workers > 1 { " (SO_REUSEPORT)" } else { "" }
         );
         match &shared.static_dir {
@@ -273,12 +290,18 @@ impl HttpServer {
     }
 }
 
-fn run_handler(handler: &Handler, request: &mut Request, sessions: Option<&Arc<Sessions>>) -> Response {
+fn respond(
+    middleware: &[Middleware],
+    request: &mut Request,
+    sessions: Option<&Arc<Sessions>>,
+    terminal: &dyn Fn(&mut Request, &mut Response),
+) -> Response {
     request.sessions = sessions.cloned();
 
     let mut response = Response::new();
-    if panic::catch_unwind(AssertUnwindSafe(|| handler(request, &mut response))).is_err() {
-        eprintln!("handler {} {} panicked -> 500", request.method, request.path);
+    let chain = AssertUnwindSafe(|| Next::new(middleware, terminal).run(request, &mut response));
+    if panic::catch_unwind(chain).is_err() {
+        eprintln!("{} {} panicked -> 500", request.method, request.path);
         response = Response::with_json(500, r#"{"error":"internal server error"}"#);
     }
 
@@ -395,7 +418,7 @@ mod tests {
         let store = Recorder { log: Arc::clone(&log), stored, fail_on };
         let sessions = Arc::new(Sessions { store: Box::new(store), ttl_secs: 100 });
         let handler: Handler = Box::new(handler);
-        let response = run_handler(&handler, &mut request, Some(&sessions));
+        let response = respond(&[], &mut request, Some(&sessions), &handler);
         let log = mem::take(&mut *log.lock().unwrap());
         (response, log)
     }
@@ -518,6 +541,6 @@ mod tests {
             Ok(_) => res.text("session"),
             Err(e) => res.status(418).text(e.to_string()),
         });
-        assert_eq!(run_handler(&handler, &mut request, None).status, 418);
+        assert_eq!(respond(&[], &mut request, None, &handler).status, 418);
     }
 }

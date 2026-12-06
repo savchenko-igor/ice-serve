@@ -100,6 +100,13 @@ impl Response {
         response
     }
 
+    pub(crate) fn adopt(&mut self, other: Response) {
+        self.status = other.status;
+        self.content_type = other.content_type;
+        self.body = other.body;
+        self.headers.extend(other.headers);
+    }
+
     pub(crate) fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
         self.headers.push((name.to_owned(), value.into()));
         self
@@ -108,6 +115,10 @@ impl Response {
     pub fn status(&mut self, status: u16) -> &mut Self {
         self.status = status;
         self
+    }
+
+    pub fn status_code(&self) -> u16 {
+        self.status
     }
 
     pub fn content_type(&mut self, content_type: impl Into<String>) -> &mut Self {

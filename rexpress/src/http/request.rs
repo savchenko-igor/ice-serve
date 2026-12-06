@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
+use super::form;
 use crate::session::{self, CookieUpdate, SESSION_COOKIE, Session, SessionHandle, Sessions, StoreError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub struct Request {
     pub version: Version,
     pub(crate) headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    pub locals: HashMap<String, String>,
     pub(crate) sessions: Option<Arc<Sessions>>,
     pub(crate) session: Option<Session>,
     pub(crate) session_loaded: bool,
@@ -39,6 +41,14 @@ impl Request {
                 .split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case(token))
         })
+    }
+
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        form::pairs(&self.query).find(|(key, _)| key == name).map(|(_, value)| value)
+    }
+
+    pub fn form(&self) -> HashMap<String, String> {
+        form::pairs(&self.body_str()).collect()
     }
 
     pub fn body_str(&self) -> Cow<'_, str> {
@@ -91,5 +101,24 @@ impl Request {
             Version::Http11 => !self.header_has_token("connection", "close"),
             Version::Http10 => self.header_has_token("connection", "keep-alive"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::{Parse, RequestParser};
+
+    #[test]
+    fn query_and_form_are_parsed() {
+        let raw = b"POST /login?next=%2Faccount&tab=a+b HTTP/1.1\r\nHost: h\r\nContent-Length: 26\r\n\r\nlogin=alice&password=x%26y";
+        let Parse::Complete(req, _) = RequestParser::default().advance(raw, 1024) else {
+            unreachable!()
+        };
+        assert_eq!(req.query_param("next").as_deref(), Some("/account"));
+        assert_eq!(req.query_param("tab").as_deref(), Some("a b"));
+        assert_eq!(req.query_param("missing"), None);
+
+        let form = req.form();
+        assert_eq!((form["login"].as_str(), form["password"].as_str()), ("alice", "x&y"));
     }
 }

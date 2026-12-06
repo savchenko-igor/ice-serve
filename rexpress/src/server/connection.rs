@@ -13,7 +13,7 @@ use std::{
 
 use mio::net::TcpStream;
 
-use super::{Config, Next};
+use super::{Config, Flow};
 use crate::http::RequestParser;
 
 const LOW_WATER: usize = 64 * 1024;
@@ -98,9 +98,9 @@ impl Connection {
         self.idle_since + config.keep_alive_timeout
     }
 
-    pub fn start_linger(&mut self, timeout: Duration) -> Next {
+    pub fn start_linger(&mut self, timeout: Duration) -> Flow {
         if self.peer_closed {
-            return Next::Close;
+            return Flow::Close;
         }
         let _ = self.stream.shutdown(Shutdown::Write);
         self.read_buf.clear();
@@ -108,15 +108,15 @@ impl Connection {
         self.drain_linger()
     }
 
-    pub fn drain_linger(&mut self) -> Next {
+    pub fn drain_linger(&mut self) -> Flow {
         let mut sink = [0u8; 4096];
         loop {
             match self.stream.read(&mut sink) {
-                Ok(0) => return Next::Close,
+                Ok(0) => return Flow::Close,
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Next::Keep,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Flow::Keep,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return Next::Close,
+                Err(_) => return Flow::Close,
             }
         }
     }

@@ -1,0 +1,9 @@
+[package]
+name = "auth-middleware"
+description = "Example: middleware that requires a login for /account, with a login form and memory sessions"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

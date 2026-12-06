@@ -12,7 +12,12 @@ const MIN_COMPRESS_SIZE: usize = 512;
 const MAX_COMPRESS_FILE: u64 = 1024 * 1024;
 const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn finalize(request: &Request, mut response: Response) -> Response {
+pub(super) fn finalize(request: &Request, response: &mut Response) {
+    let owned = mem::replace(response, Response::new());
+    *response = negotiated(request, owned);
+}
+
+fn negotiated(request: &Request, mut response: Response) -> Response {
     let cacheable = response.status == 200 && matches!(request.method.as_str(), "GET" | "HEAD");
 
     if cacheable {
