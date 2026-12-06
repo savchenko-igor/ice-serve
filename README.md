@@ -1,17 +1,17 @@
 # rexpress
 
-A lightweight multithreaded HTTP/1.1 server for Rust in the Node.js style, built on
-[mio](https://crates.io/crates/mio). The HTTP parser, gzip, JSON and sessions are part of the
-library.
+A lightweight multithreaded HTTP/1.1 and WebSocket server for Rust in the Node.js style, built
+on [mio](https://crates.io/crates/mio) and [tungstenite](https://crates.io/crates/tungstenite).
+The HTTP parser, gzip, JSON and sessions are part of the library.
 
 ## Highlights
 
 - **Node.js-style handlers.** A route is a closure that gets the request and the response,
   `|req, res|`, like `(req, res) => ...` in Express. The response sends text, HTML, JSON, a
   buffer, a byte array, a file by its path or a stream.
-- **Monolithic build.** Your handlers and the server with HTTP, static file serving, gzip,
-  sessions and JSON compile into one native binary, and the library's only direct dependency
-  is mio. Static files and the frontend bundle stay on disk and are read from the directory you
+- **Monolithic build.** Your handlers and the server with HTTP, WebSocket, static file serving,
+  gzip, sessions and JSON compile into one native binary, and the library's only direct
+  dependencies are mio and tungstenite, with no async runtime. Static files and the frontend bundle stay on disk and are read from the directory you
   configure. The `react-ssr` example links V8 into the same binary and renders React inside
   the server process: Node.js is used to build the frontend bundle, the running server does
   not need it.
@@ -37,6 +37,7 @@ response.
 - Keep-alive, pipelining, chunked bodies in both directions, streaming responses
 - Static files with `Content-Type`, `ETag` / `304`, single-range `Range` requests and gzip
 - Express-style middleware by path prefix
+- WebSocket on the same port, with broadcast to every connected client across all workers
 - Server-side sessions in memory or in your own storage
 - Slowloris timeouts, a connection limit, graceful shutdown on Ctrl+C and SIGTERM
 - A per-worker startup hook for thread-local resources such as a warm V8 isolate
@@ -70,11 +71,13 @@ newer (or musl 1.1.20): session IDs come from `getrandom(2)`.
 |---|---|---|
 | `basic` | http://127.0.0.1:7878 | Pages, login and logout, JSON API, NDJSON streaming, static files, sessions stored as JSON files |
 | `react-ssr` | http://127.0.0.1:7879 | React rendered in V8 inside the server, hydration in the browser, sessions in memory |
+| `websocket-chat` | http://127.0.0.1:7881 | Chat in the browser over WebSocket, broadcast to every open tab, online counter |
 | `auth-middleware` | http://127.0.0.1:7880 | Middleware that sends visitors who are not logged in to a login form, account page, name change over a JSON API, request logging, sessions in memory |
 
 ```sh
 cargo run -p basic
 cargo run -p auth-middleware
+cargo run -p websocket-chat
 ```
 
 The React example needs its frontend built first:
@@ -93,6 +96,7 @@ The first build of `react-ssr` downloads a prebuilt V8 library.
 | Component | Used by | Purpose |
 |---|---|---|
 | [mio](https://crates.io/crates/mio) 1.2, with libc and log | rexpress | Non-blocking sockets and the epoll event loop |
+| [tungstenite](https://crates.io/crates/tungstenite) 0.30 without default features, with bytes, rand and thiserror | rexpress | WebSocket frames, ping and pong, close handshake |
 | [v8](https://crates.io/crates/v8) 135 | `react-ssr` example | V8 JavaScript engine linked into the server |
 | [deno_core_icudata](https://crates.io/crates/deno_core_icudata) 0.74 | `react-ssr` example | ICU data for `Intl` and `toLocaleString` in V8 |
 | React 19, react-dom 19 | `react-ssr` example | UI rendered on the server and hydrated in the browser |
@@ -274,6 +278,84 @@ server.use_middleware("/", |req, res, next| {
 - [`examples/auth-middleware`](examples/auth-middleware/src/main.rs) is a complete example: a
   middleware on `/account` lets `/account/login` through, sends other pages to the login form
   and answers `401` to API calls, and the handlers use the login it puts into `req.locals`.
+
+## WebSocket
+
+`register_websocket` opens a WebSocket endpoint on a path of the same server and port:
+
+```rust
+use rexpress::websocket::{Event, Message};
+
+server.register_websocket("/ws", |ws, event| match event {
+    Event::Open => ws.send("welcome"),
+    Event::Message(Message::Text(text)) => ws.broadcast(format!("{}: {text}", ws.id())),
+    Event::Message(Message::Binary(bytes)) => ws.send(bytes),
+    Event::Close => ws.broadcast(format!("{} left", ws.id())),
+});
+```
+
+In the browser:
+
+```js
+const socket = new WebSocket(`ws://${location.host}/ws`);
+socket.addEventListener("message", (event) => console.log(event.data));
+socket.send("hello");
+```
+
+- The closure gets every event of a connection: `Event::Open`, `Event::Message` with
+  `Message::Text(String)` or `Message::Binary(Vec<u8>)`, and `Event::Close` exactly once when
+  the connection ends for any reason.
+- `ws.send(message)` sends to this connection, `ws.broadcast(message)` to every connection on
+  the same path in all workers, including this one. `send` and `broadcast` take a `&str`, a
+  `String`, a `Vec<u8>` or a `&[u8]`; messages sent to a closed connection are dropped.
+- `ws.close()` closes the connection, `ws.id()` is a number unique within the server, and
+  `ws.path()` is the endpoint path.
+- A path without `register_websocket` is not a WebSocket endpoint, and nothing runs for
+  WebSocket on it.
+
+The connection starts as an HTTP `GET` request, so middleware on the path runs before the
+socket opens. It can refuse the request, and the values it puts into `req.locals` are available
+as `ws.locals()`:
+
+```rust
+use rexpress::websocket::Event;
+
+server.use_middleware("/ws", |req, res, next| {
+    let login = req
+        .existing_session()
+        .ok()
+        .flatten()
+        .and_then(|session| session.get("login").map(str::to_owned));
+    match login {
+        Some(login) => {
+            req.locals.insert("login".to_owned(), login);
+            next.run(req, res);
+        }
+        None => res.status(401).text("Log in first"),
+    }
+});
+
+server.register_websocket("/ws", |ws, event| {
+    if event == Event::Open {
+        let greeting = format!("Hello, {}", ws.locals()["login"]);
+        ws.send(greeting);
+    }
+});
+```
+
+- A plain request to a WebSocket path gets `426 Upgrade Required`, a method other than `GET`
+  gets `405`.
+- Messages and frames are limited to 1 MiB; a larger message closes the connection with code
+  `1009`.
+- rexpress sends a ping after 30 seconds without data from the client and closes the
+  connection if nothing arrives within the next 30 seconds. A client that does not read and
+  lets more than 16 MiB of outgoing data pile up is disconnected.
+- On Ctrl+C or SIGTERM open connections get a close frame with code `1001` and the server waits
+  for the clients to answer, no longer than the shutdown timeout.
+- The closure runs on the worker's event loop like an HTTP handler; a panic in it closes the
+  connection with code `1011`.
+- [`examples/websocket-chat`](examples/websocket-chat/src/main.rs) is a complete chat with a
+  browser page.
 
 ## JSON
 
@@ -495,6 +577,7 @@ rexpress/            the server library
 examples/basic/       pages, JSON API, sessions in JSON files
 examples/react-ssr/   React SSR in V8, sessions in memory
 examples/auth-middleware/  middleware with a login form, sessions in memory
+examples/websocket-chat/   chat over WebSocket with a browser page
 ```
 
 ## Tests

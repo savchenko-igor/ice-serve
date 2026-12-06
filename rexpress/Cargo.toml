@@ -1,8 +1,9 @@
 [package]
 name = "rexpress"
-description = "Lightweight multithreaded HTTP/1.1 server on mio: keep-alive, sessions, static files, gzip"
+description = "Lightweight multithreaded HTTP/1.1 and WebSocket server on mio in the Express style"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 mio = { version = "1.2.5", features = ["os-poll", "net"] }
+tungstenite = { version = "0.30", default-features = false }

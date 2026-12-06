@@ -13,7 +13,10 @@ use std::{
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize},
+    },
     thread,
     time::Duration,
 };
@@ -24,6 +27,7 @@ use crate::{
     http::{Request, Response},
     middleware::{Middleware, Next},
     session::{CookieUpdate, SESSION_COOKIE, SessionStore, Sessions},
+    websocket::{self, Event, WebSocket},
 };
 use worker::Worker;
 
@@ -38,6 +42,10 @@ const MAX_BODY_SIZE: usize = 1024 * 1024;
 const MAX_READ_BUFFER: usize = 2 * MAX_BODY_SIZE;
 
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
+const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+const MAX_WEBSOCKET_BACKLOG: usize = 16 * 1024 * 1024;
 
 const SERVER_NAME: &str = "rexpress";
 
@@ -83,12 +91,32 @@ struct Shared {
     config: Config,
     statuses: HashMap<u16, &'static str>,
     routes: Routes,
+    websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
     static_dir: Option<Arc<Path>>,
     sessions: Option<Arc<Sessions>>,
     active_connections: Arc<AtomicUsize>,
+    next_socket_id: AtomicU64,
+    outboxes: Vec<Mutex<Vec<Outgoing>>>,
     wakers: Vec<Waker>,
     worker_start: Option<WorkerHook>,
+}
+
+struct Outgoing {
+    path: String,
+    message: websocket::Message,
+}
+
+impl Shared {
+    fn broadcast(&self, path: &str, message: &websocket::Message) {
+        for (outbox, waker) in self.outboxes.iter().zip(&self.wakers) {
+            outbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Outgoing { path: path.to_owned(), message: message.clone() });
+            let _ = waker.wake();
+        }
+    }
 }
 
 pub struct HttpServer {
@@ -97,6 +125,7 @@ pub struct HttpServer {
     config: Config,
     statuses: HashMap<u16, &'static str>,
     routes: Routes,
+    websockets: HashMap<String, websocket::Handler>,
     middleware: Vec<Middleware>,
     static_dir: Option<PathBuf>,
     sessions: Option<Sessions>,
@@ -137,6 +166,7 @@ impl HttpServer {
             config: Config::default(),
             statuses,
             routes: HashMap::new(),
+            websockets: HashMap::new(),
             middleware: Vec::new(),
             static_dir: None,
             sessions: None,
@@ -204,6 +234,13 @@ impl HttpServer {
             .insert(method.to_owned(), Box::new(handler));
     }
 
+    pub fn register_websocket<F>(&mut self, path: &str, handler: F)
+    where
+        F: Fn(&mut WebSocket<'_>, Event) + Send + Sync + 'static,
+    {
+        self.websockets.insert(path.to_owned(), Arc::new(handler));
+    }
+
     pub fn set_static_directory(&mut self, dir: impl AsRef<Path>) {
         let dir = dir.as_ref();
         let resolved = fs::canonicalize(dir).unwrap_or_else(|e| {
@@ -223,10 +260,13 @@ impl HttpServer {
             config: self.config,
             statuses: self.statuses,
             routes: self.routes,
+            websockets: self.websockets,
             middleware: self.middleware,
             static_dir: self.static_dir.map(Arc::from),
             sessions: self.sessions.map(Arc::new),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            next_socket_id: AtomicU64::new(1),
+            outboxes: wakers.iter().map(|_| Mutex::default()).collect(),
             wakers,
             worker_start: self.worker_start,
         }

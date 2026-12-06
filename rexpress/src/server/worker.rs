@@ -3,22 +3,24 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     io::{self, Read, Write},
+    mem,
     panic::{self, AssertUnwindSafe},
-    sync::Arc,
+    sync::{Arc, PoisonError, atomic::Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mio::{Events, Interest, Poll, Token, net::TcpListener};
 
 use super::{
-    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, SERVER_NAME,
-    SESSION_CLEANUP_INTERVAL, Shared, WAKER,
+    BUSY_RESPONSE, FIRST_CONNECTION_TOKEN, Flow, LISTENER, MAX_BODY_SIZE, MAX_READ_BUFFER, MAX_WEBSOCKET_BACKLOG,
+    SERVER_NAME, SESSION_CLEANUP_INTERVAL, Shared, WAKER, WEBSOCKET_PING_INTERVAL,
     connection::{Connection, Flush, Permit, Source},
     signal,
 };
 use crate::{
     http::{self, Body, Parse, Response, Version},
     session,
+    websocket::{Socket, Upgrade},
 };
 
 pub(super) struct Worker {
@@ -101,6 +103,7 @@ impl Worker {
                 }
             }
 
+            self.deliver_broadcasts();
             self.run_timers();
 
             if Instant::now() >= next_session_cleanup {
@@ -138,6 +141,22 @@ impl Worker {
         }
         for conn in self.connections.values_mut() {
             conn.close_after_write = true;
+        }
+
+        let sockets: Vec<Token> = self
+            .connections
+            .iter()
+            .filter(|(_, conn)| conn.websocket.is_some())
+            .map(|(token, _)| *token)
+            .collect();
+        for token in sockets {
+            if let Some(conn) = self.connections.get_mut(&token)
+                && let Some(socket) = conn.websocket.as_mut()
+            {
+                socket.going_away();
+                conn.out.push(socket.take_output());
+            }
+            self.handle_connection(token);
         }
     }
 
@@ -187,21 +206,98 @@ impl Worker {
                 self.schedule(token, &mut conn);
                 self.connections.insert(token, conn);
             }
-            Flow::Close => {
-                let _ = self.poll.registry().deregister(&mut conn.stream);
-            }
+            Flow::Close => self.finish(conn),
         }
     }
 
     fn close(&mut self, token: Token) {
-        if let Some(mut conn) = self.connections.remove(&token) {
-            let _ = self.poll.registry().deregister(&mut conn.stream);
+        if let Some(conn) = self.connections.remove(&token) {
+            self.finish(conn);
+        }
+    }
+
+    fn finish(&self, mut conn: Connection) {
+        if let Some(socket) = conn.websocket.as_mut() {
+            let shared = &self.shared;
+            socket.finish(&|path, message| shared.broadcast(path, message));
+        }
+        let _ = self.poll.registry().deregister(&mut conn.stream);
+    }
+
+    fn open_websocket(&self, conn: &mut Connection, upgrade: Upgrade) -> Flow {
+        let shared = &self.shared;
+        let id = shared.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        let broadcast = |path: &str, message: &_| shared.broadcast(path, message);
+        let mut socket = Box::new(Socket::open(id, upgrade, WEBSOCKET_PING_INTERVAL, &broadcast));
+        socket.receive(&mem::take(&mut conn.read_buf), &broadcast);
+        conn.responding = false;
+        conn.websocket = Some(socket);
+        Self::drive_websocket(shared, conn)
+    }
+
+    fn drive_websocket(shared: &Shared, conn: &mut Connection) -> Flow {
+        let Some(socket) = conn.websocket.as_mut() else {
+            return Flow::Close;
+        };
+        let broadcast = |path: &str, message: &_| shared.broadcast(path, message);
+        let mut chunk = [0u8; 16 * 1024];
+        while !conn.peer_closed && !socket.is_closed() {
+            match conn.stream.read(&mut chunk) {
+                Ok(0) => conn.peer_closed = true,
+                Ok(n) => socket.receive(&chunk[..n], &broadcast),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Flow::Close,
+            }
+        }
+        conn.out.push(socket.take_output());
+        if conn.out.queued() > MAX_WEBSOCKET_BACKLOG {
+            return Flow::Close;
+        }
+        match conn.out.flush(&mut conn.stream, &mut conn.last_write) {
+            Flush::Blocked => Flow::Keep,
+            Flush::Error => Flow::Close,
+            Flush::Done if conn.peer_closed => Flow::Close,
+            Flush::Done if socket.is_closed() => conn.start_linger(shared.config.linger_timeout),
+            Flush::Done => Flow::Keep,
+        }
+    }
+
+    fn deliver_broadcasts(&mut self) {
+        let Some(outbox) = self.shared.outboxes.get(self.id) else {
+            return;
+        };
+        let pending = mem::take(&mut *outbox.lock().unwrap_or_else(PoisonError::into_inner));
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut touched = Vec::new();
+        for (token, conn) in &mut self.connections {
+            let Some(socket) = conn.websocket.as_mut() else {
+                continue;
+            };
+            let matched: Vec<_> = pending.iter().filter(|item| item.path == socket.path()).collect();
+            if matched.is_empty() {
+                continue;
+            }
+            for item in matched {
+                socket.send(item.message.clone());
+            }
+            conn.out.push(socket.take_output());
+            touched.push(*token);
+        }
+        for token in touched {
+            self.handle_connection(token);
         }
     }
 
     fn drive(&mut self, conn: &mut Connection) -> Flow {
         if conn.lingering.is_some() {
             return conn.drain_linger();
+        }
+        if conn.websocket.is_some() {
+            return Self::drive_websocket(&self.shared, conn);
         }
         if !conn.peer_closed && Self::read_available(conn).is_err() {
             return Flow::Close;
@@ -244,7 +340,7 @@ impl Worker {
                     conn.reset_request();
                     conn.close_after_write = true;
                     let response = Response::with_text(status, self.reason(status));
-                    self.queue_response(conn, response, false, false, Version::Http11);
+                    self.queue_response(conn, response, false, false, Version::Http11, false);
                 }
                 Parse::Complete(request, consumed) => {
                     conn.read_buf.drain(..consumed);
@@ -258,8 +354,19 @@ impl Worker {
                     let head_only = request.method == "HEAD";
                     let version = request.version;
 
-                    let response = self.shared.dispatch(self.id, request);
-                    self.queue_response(conn, response, keep_alive, head_only, version);
+                    let mut response = self.shared.dispatch(self.id, request);
+                    let upgrade = match response.upgrade.take() {
+                        Some(upgrade) if response.status == 101 && self.shutdown_deadline.is_none() => Some(upgrade),
+                        Some(_) if response.status == 101 => {
+                            response = Response::with_text(503, self.reason(503));
+                            None
+                        }
+                        _ => None,
+                    };
+                    self.queue_response(conn, response, keep_alive, head_only, version, upgrade.is_some());
+                    if let Some(upgrade) = upgrade {
+                        return self.open_websocket(conn, upgrade);
+                    }
                 }
             }
         }
@@ -325,14 +432,19 @@ impl Worker {
                     self.schedule(token, &mut conn);
                     self.connections.insert(token, conn);
                 }
-                Flow::Close => {
-                    let _ = self.poll.registry().deregister(&mut conn.stream);
-                }
+                Flow::Close => self.finish(conn),
             }
         }
     }
 
     fn on_timeout(&mut self, conn: &mut Connection) -> Flow {
+        if let Some(socket) = conn.websocket.as_mut() {
+            if !conn.out.is_empty() || !socket.check_alive() {
+                return Flow::Close;
+            }
+            conn.out.push(socket.take_output());
+            return Self::drive_websocket(&self.shared, conn);
+        }
         if conn.lingering.is_some() || !conn.out.is_empty() {
             return Flow::Close;
         }
@@ -340,7 +452,7 @@ impl Worker {
             conn.reset_request();
             conn.close_after_write = true;
             let response = Response::with_text(408, self.reason(408));
-            self.queue_response(conn, response, false, false, Version::Http11);
+            self.queue_response(conn, response, false, false, Version::Http11, false);
             return self.drive(conn);
         }
         Flow::Close
@@ -353,8 +465,9 @@ impl Worker {
         mut keep_alive: bool,
         head_only: bool,
         version: Version,
+        upgrading: bool,
     ) {
-        let Response { status, content_type, headers, body } = response;
+        let Response { status, content_type, headers, body, .. } = response;
 
         let bodyless = status < 200 || status == 204 || status == 304;
         let framing = if bodyless {
@@ -390,7 +503,9 @@ impl Worker {
             Framing::Chunked => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
             Framing::None | Framing::UntilClose => {}
         }
-        if keep_alive {
+        if upgrading {
+            head.extend_from_slice(b"Connection: Upgrade\r\n");
+        } else if keep_alive {
             let _ = write!(
                 head,
                 "Connection: keep-alive\r\nKeep-Alive: timeout={}\r\n",

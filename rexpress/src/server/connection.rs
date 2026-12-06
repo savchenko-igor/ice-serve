@@ -14,7 +14,7 @@ use std::{
 use mio::net::TcpStream;
 
 use super::{Config, Flow};
-use crate::http::RequestParser;
+use crate::{http::RequestParser, websocket::Socket};
 
 const LOW_WATER: usize = 64 * 1024;
 const FILE_CHUNK: usize = 64 * 1024;
@@ -33,6 +33,7 @@ pub(super) struct Connection {
     pub idle_since: Instant,
     pub last_write: Instant,
     pub timer_at: Option<Instant>,
+    pub websocket: Option<Box<Socket>>,
     _permit: Permit,
 }
 
@@ -71,11 +72,16 @@ impl Connection {
             idle_since: now,
             last_write: now,
             timer_at: None,
+            websocket: None,
         }
     }
 
     pub fn is_idle(&self) -> bool {
-        self.out.is_empty() && !self.responding && self.read_buf.is_empty() && self.lingering.is_none()
+        self.out.is_empty()
+            && !self.responding
+            && self.read_buf.is_empty()
+            && self.lingering.is_none()
+            && self.websocket.is_none()
     }
 
     pub fn reset_request(&mut self) {
@@ -87,6 +93,9 @@ impl Connection {
     pub fn deadline(&self, config: &Config) -> Instant {
         if let Some(deadline) = self.lingering {
             return deadline;
+        }
+        if let (Some(socket), true) = (&self.websocket, self.out.is_empty()) {
+            return socket.deadline();
         }
         if !self.out.is_empty() {
             return self.last_write + config.write_timeout;
@@ -180,6 +189,10 @@ pub(super) struct OutQueue {
 impl OutQueue {
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty() && self.source.is_none()
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queued
     }
 
     pub fn push(&mut self, data: Vec<u8>) {

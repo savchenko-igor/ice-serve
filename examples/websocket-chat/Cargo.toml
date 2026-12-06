@@ -1,0 +1,9 @@
+[package]
+name = "websocket-chat"
+description = "Example: chat over WebSocket with broadcast to every connected browser"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

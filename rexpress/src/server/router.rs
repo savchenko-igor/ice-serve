@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use super::{STATIC_URL_PREFIX, Shared, allow_header, method_not_allowed, negotiate, not_found, respond, static_files};
-use crate::http::{Request, Response};
+use crate::{
+    http::{Request, Response},
+    websocket,
+};
 
 impl Shared {
     pub(super) fn dispatch(&self, worker: usize, mut request: Request) -> Response {
@@ -18,6 +21,13 @@ impl Shared {
     fn route(&self, request: &mut Request, res: &mut Response) {
         if request.method == "OPTIONS" {
             return res.adopt(self.options(request));
+        }
+
+        if let Some(handler) = self.websockets.get(request.path.as_str()) {
+            return match request.method.as_str() {
+                "GET" => websocket::handshake(request, res, handler),
+                _ => res.adopt(method_not_allowed("GET, OPTIONS".to_owned())),
+            };
         }
 
         if let Some(methods) = self.routes.get(request.path.as_str()) {
@@ -44,6 +54,8 @@ impl Shared {
         let allow = if request.path == "*" {
             let all = self.routes.values().flat_map(|m| m.keys().map(String::as_str));
             allow_header(all.chain(["GET"]))
+        } else if self.websockets.contains_key(request.path.as_str()) {
+            "GET, OPTIONS".to_owned()
         } else if let Some(methods) = self.routes.get(request.path.as_str()) {
             allow_header(methods.keys().map(String::as_str))
         } else if self.static_target(&request.path).is_some() {
@@ -152,6 +164,58 @@ mod tests {
             assert_eq!(response.status, 403, "{path}");
         }
         assert_eq!(get(&shared, "GET /static/%2570rivate/plan.txt HTTP/1.1").status, 404);
+    }
+
+    fn websocket_server() -> Shared {
+        let mut server = HttpServer::new("127.0.0.1:0");
+        server.use_middleware("/private", |req, res, next| match req.header("x-token") {
+            Some("secret") => {
+                req.locals.insert("user".to_owned(), "alice".to_owned());
+                next.run(req, res);
+            }
+            _ => res.status(401).text("log in first"),
+        });
+        server.register_websocket("/ws", |_ws, _event| {});
+        server.register_websocket("/private/ws", |_ws, _event| {});
+        server.into_shared(Vec::new())
+    }
+
+    const HANDSHAKE: &str = "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
+    #[test]
+    fn websocket_handshake_is_accepted() {
+        let shared = websocket_server();
+        let response = get(&shared, &format!("GET /ws HTTP/1.1\r\n{HANDSHAKE}"));
+        assert_eq!(response.status, 101);
+        assert_eq!(response.header("upgrade"), Some("websocket"));
+        assert_eq!(response.header("sec-websocket-accept"), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert!(response.upgrade.is_some());
+    }
+
+    #[test]
+    fn websocket_path_rejects_plain_requests() {
+        let shared = websocket_server();
+
+        let plain = get(&shared, "GET /ws HTTP/1.1");
+        assert_eq!((plain.status, plain.upgrade.is_some()), (426, false));
+
+        let old_version = get(&shared, &format!("GET /ws HTTP/1.1\r\n{}", HANDSHAKE.replace(": 13", ": 8")));
+        assert_eq!(old_version.header("sec-websocket-version"), Some("13"));
+
+        let post = get(&shared, &format!("POST /ws HTTP/1.1\r\n{HANDSHAKE}"));
+        assert_eq!((post.status, post.header("allow")), (405, Some("GET, OPTIONS")));
+    }
+
+    #[test]
+    fn middleware_guards_the_websocket_handshake() {
+        let shared = websocket_server();
+
+        let denied = get(&shared, &format!("GET /private/ws HTTP/1.1\r\n{HANDSHAKE}"));
+        assert_eq!((denied.status, denied.upgrade.is_some()), (401, false));
+
+        let allowed = get(&shared, &format!("GET /private/ws HTTP/1.1\r\nX-Token: secret\r\n{HANDSHAKE}"));
+        assert_eq!(allowed.status, 101);
+        assert!(allowed.upgrade.is_some());
     }
 
     #[test]

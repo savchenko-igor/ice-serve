@@ -1,5 +1,5 @@
 [workspace]
-members = ["rexpress", "examples/basic", "examples/react-ssr", "examples/auth-middleware"]
+members = ["rexpress", "examples/basic", "examples/react-ssr", "examples/auth-middleware", "examples/websocket-chat"]
 resolver = "3"
 
 [workspace.package]

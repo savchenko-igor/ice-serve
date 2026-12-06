@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebSocket chat</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>WebSocket chat</h1>
+    <p class="status" id="status">Connecting...</p>
+    <ul class="log" id="log" aria-live="polite"></ul>
+    <form id="chat-form">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" maxlength="24" value="Guest" required>
+      <label for="text">Message</label>
+      <input id="text" name="text" type="text" maxlength="500" autocomplete="off" required autofocus>
+      <div class="actions">
+        <button class="btn" type="submit">Send</button>
+      </div>
+    </form>
+  </main>
+
+  <script>
+    const status = document.getElementById("status");
+    const log = document.getElementById("log");
+    const form = document.getElementById("chat-form");
+
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const socket = new WebSocket(`${scheme}://${location.host}/chat`);
+
+    function append(className, name, text) {
+      const item = document.createElement("li");
+      item.className = className;
+      if (name) {
+        const author = document.createElement("span");
+        author.className = "name";
+        author.textContent = name;
+        item.append(author);
+      }
+      item.append(text);
+      log.append(item);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    socket.addEventListener("open", () => {
+      status.textContent = "Connected";
+      status.classList.add("online");
+    });
+
+    socket.addEventListener("close", () => {
+      status.textContent = "Disconnected, reload the page to connect again";
+      status.classList.remove("online");
+    });
+
+    socket.addEventListener("message", (event) => {
+      const data = JSON.parse(event.data);
+      if (data.type === "chat") {
+        append("chat", data.name, data.text);
+      } else if (data.type === "online") {
+        status.textContent = `Connected, ${data.count} online`;
+      } else {
+        append("system", "", data.text);
+      }
+    });
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      socket.send(JSON.stringify({ name: form.name.value, text: form.text.value }));
+      form.text.value = "";
+    });
+  </script>
+</body>
+</html>

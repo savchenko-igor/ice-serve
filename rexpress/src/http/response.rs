@@ -1,6 +1,7 @@
 use std::{borrow::Cow, fs::File, io, path::Path, time::UNIX_EPOCH};
 
 use super::date::format_http_date;
+use crate::websocket::Upgrade;
 
 const HTML: &str = "text/html; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -19,6 +20,7 @@ pub struct Response {
     pub(crate) content_type: Option<String>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Body,
+    pub(crate) upgrade: Option<Upgrade>,
 }
 
 pub trait SendBody {
@@ -79,7 +81,7 @@ impl Response {
     }
 
     pub(crate) fn with_status(status: u16) -> Self {
-        Self { status, content_type: None, headers: Vec::new(), body: Body::Empty }
+        Self { status, content_type: None, headers: Vec::new(), body: Body::Empty, upgrade: None }
     }
 
     pub(crate) fn with_text(status: u16, text: impl Into<String>) -> Self {
