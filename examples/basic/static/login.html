@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/favicon.png" type="image/png">
+</head>
+<body>
+  <main class="card">
+    <h1>Log in</h1>
+    <p class="muted">No password: the server just remembers your name in the session.</p>
+
+    <form id="login-form">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" autocomplete="username" required autofocus>
+      <p class="error" id="error" role="alert"></p>
+      <div class="actions">
+        <button class="btn" type="submit">Log in</button>
+        <a class="btn secondary" href="/">Home</a>
+      </div>
+    </form>
+  </main>
+
+  <script>
+    const form = document.getElementById("login-form");
+    const error = document.getElementById("error");
+    const button = form.querySelector("button");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      error.textContent = "";
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/login", {
+          method: "POST",
+          body: form.name.value.trim(),
+        });
+        if (response.ok) {
+          location.href = "/account";
+          return;
+        }
+        const data = await response.json().catch(() => ({}));
+        error.textContent = data.error || `Error ${response.status}`;
+      } catch {
+        error.textContent = "Server unavailable";
+      }
+      button.disabled = false;
+    });
+  </script>
+</body>
+</html>

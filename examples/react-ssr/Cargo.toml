@@ -1,0 +1,11 @@
+[package]
+name = "react-ssr"
+description = "Example: React app with server-side rendering in V8 on rexpress"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+deno_core_icudata = "=0.74.0"
+rexpress = { path = "../../rexpress" }
+v8 = "=135.1.1"

@@ -1,0 +1,9 @@
+[package]
+name = "basic"
+description = "Example: pages, login/logout with sessions, JSON API, static files"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rexpress = { path = "../../rexpress" }

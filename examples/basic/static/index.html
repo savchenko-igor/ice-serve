@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rust HTTP server</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="/static/favicon.png" type="image/png">
+</head>
+<body>
+  <main class="card">
+    <img class="logo" src="/static/favicon.png" width="48" height="48" alt="">
+    <h1>Hello from Rust</h1>
+    <p class="muted">Multithreaded HTTP/1.1 server on <code>mio</code>, no frameworks.</p>
+    <ul class="features">
+      <li>keep-alive, pipelining, chunked in both directions</li>
+      <li>static files: ETag/304, Range, gzip</li>
+      <li>server-side sessions in JSON files</li>
+      <li>slowloris timeouts, graceful shutdown</li>
+    </ul>
+    <div class="actions">
+      <a class="btn" href="/login">Log in</a>
+      <a class="btn secondary" href="/account">Account</a>
+    </div>
+  </main>
+</body>
+</html>
